@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""turn: heavy commands on one computer take turns.
+
+turn COMMAND...          run it when there's a free place and enough memory
+turn -m 8G COMMAND...    let it use up to 8 GB (the usual limit is 4 GB)
+turn --now COMMAND...    don't wait for a place, only for memory
+turn                     what's running and what's waiting
+turn places 3            how many run at once
+turn on                  make Claude Code and Codex use turn for builds
+turn off                 stop doing that
+"""
+import ctypes, fcntl, json, os, re, shlex, shutil, signal, subprocess, sys, time
+from contextlib import contextmanager
+from pathlib import Path
+
+LINUX = sys.platform.startswith('linux')
+HOME = Path.home()
+LINE = Path(os.environ.get('TURN_DIR') or f'/tmp/turn-{os.getuid()}')
+CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or HOME / '.config') / 'turn'
+GB = 1 << 30
+
+# What the hook sends back to the line. ~/.config/turn/heavy adds more, one to a row.
+HEAVY = [p.split() for p in '''cargo build|cargo b|cargo test|cargo t|cargo check|cargo c|cargo clippy|cargo run|cargo r|cargo bench
+cargo doc|cargo install|cargo nextest|make|gmake|ninja|cmake --build|ctest|meson compile|lake build|go build|go test|swift build
+swift test|xcodebuild|mvn|gradle|gradlew|bazel build|bazel test|docker build|docker buildx|podman build|wasm-pack build|ffmpeg|blender'''.replace('\n', '|').split('|')]
+QUICK = {'--help', '-h', '--version', '-version', '-V', 'clean', '-n', '--dry-run', '-frames:v', '-vframes'}
+
+
+def say(text):
+    print(f'turn: {text}', file=sys.stderr, flush=True)
+
+
+def run_quietly(*args):
+    try:
+        return subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return subprocess.CompletedProcess(args, 1, '')
+
+
+# ---- memory
+
+def total():
+    return os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES')
+
+
+def available():
+    if LINUX:
+        return int(re.search(r'MemAvailable:\s+(\d+)', Path('/proc/meminfo').read_text())[1]) * 1024
+    out = run_quietly('vm_stat').stdout
+    pages = sum(int(n) for n in re.findall(r'Pages (?:free|inactive|speculative|purgeable):\s+(\d+)', out))
+    return pages * int(re.search(r'page size of (\d+)', out)[1])
+
+
+def using(jobs):
+    """What each job and everything it started holds now."""
+    kids, rss = {}, {}
+    for row in run_quietly('ps', '-axo', 'pid=,ppid=,rss=').stdout.splitlines():
+        pid, parent, kb = map(int, row.split())
+        kids.setdefault(parent, []).append(pid)
+        rss[pid] = kb * 1024
+
+    def tree(pid):
+        return rss.get(pid, 0) + sum(map(tree, kids.get(pid, [])))
+    return [tree(j['job']) if j['job'] else 0 for j in jobs]
+
+
+def spare(running):
+    """Free memory, less what the running jobs were promised and haven't taken yet."""
+    return available() - sum(max(0, j['mem'] - now) for j, now in zip(running, using(running) if running else []))
+
+
+def size(text):
+    m = re.fullmatch(r'(\d+(?:\.\d+)?)([gm]?)b?', text.lower())
+    if not m:
+        sys.exit(f'turn: how much memory is "{text}"? Write it like 8G or 512M.')
+    return int(float(m[1]) * (1 << 20 if m[2] == 'm' else GB))
+
+
+def gb(n):
+    return f'{n / GB:.1f}'.replace('.0', '') + ' GB'
+
+
+# ---- the line: one locked file for each command. The lock goes when its owner does, however that ends.
+
+@contextmanager
+def gate():
+    LINE.mkdir(mode=0o700, exist_ok=True)
+    if LINE.stat().st_uid != os.getuid():
+        raise PermissionError(f'{LINE} belongs to someone else')
+    with open(LINE / 'gate', 'w') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def everyone():
+    """Everyone in the line, first come first. Call it inside the gate."""
+    found = []
+    for path in sorted(LINE.glob('*.job')):
+        with open(path) as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                path.unlink()
+            except BlockingIOError:
+                found.append({**json.load(f), 'id': path.stem})
+    return found
+
+
+class Ticket:
+    def __init__(self, command, mem, now):
+        self.id = f'{time.time_ns()}-{os.getpid()}'
+        self.is_ = {'pid': os.getpid(), 'job': None, 'command': command, 'cwd': os.getcwd(), 'mem': mem, 'now': now, 'since': time.time(), 'started': None}
+        with gate():
+            self.file = open(LINE / f'{self.id}.job', 'w')
+            fcntl.flock(self.file, fcntl.LOCK_EX)
+            self.write()
+
+    def write(self, **new):
+        self.is_.update(new)
+        self.file.seek(0)
+        self.file.truncate()
+        json.dump(self.is_, self.file)
+        self.file.flush()
+
+    def wait(self):
+        told = None
+        while True:
+            with gate():
+                line = everyone()
+                running = [j for j in line if j['started']]
+                taken = [j for j in running if not j['now']]
+                ahead = [j for j in line if not j['started'] and not j['now'] and j['id'] < self.id]
+                if not self.is_['now'] and (ahead or len(taken) >= places()):
+                    why = 'waiting behind ' + ', '.join(name(j) for j in taken + ahead)
+                elif spare(running) < self.is_['mem']:
+                    why = f"waiting for {gb(self.is_['mem'])} of free memory"
+                else:
+                    self.write(started=time.time())
+                    if told:
+                        say(f"started after {ago(self.is_['since'])}")
+                    return
+            if why != told:
+                say(why)
+                told = why
+            time.sleep(1 if why.startswith('waiting behind') and ahead else .3)
+
+    def leave(self):
+        with gate():
+            (LINE / f'{self.id}.job').unlink(missing_ok=True)
+
+
+def cores():
+    return len(os.sched_getaffinity(0)) if LINUX else os.cpu_count() or 1
+
+
+def places():
+    try:
+        return max(1, int((CONFIG / 'places').read_text()))
+    except (OSError, ValueError):
+        return 2 if cores() >= 8 else 1
+
+
+def ago(t):
+    s = int(time.time() - t)
+    return f'{s} s' if s < 60 else f'{s // 60} min' if s < 3600 else f'{s // 3600} h {s % 3600 // 60} min'
+
+
+def short(path):
+    return '~' + path[len(str(HOME)):] if path == str(HOME) or path.startswith(f'{HOME}/') else path
+
+
+def name(j):
+    text = ' '.join(shlex.join(j['command']).split())
+    return f"{text if len(text) < 44 else text[:42] + '…'} ({short(j['cwd'])})"
+
+
+# ---- running one
+
+def die_with_parent():
+    os.nice(10)
+    if LINUX:
+        try:
+            Path('/proc/self/oom_score_adj').write_text('800')  # if the computer runs out, this goes first
+        except OSError:
+            pass
+        ctypes.CDLL(None).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+
+
+def run(command, mem, now):
+    if not shutil.which(command[0]):
+        say(f'{command[0]}: command not found. Put turn right in front of the heavy command.')
+        return 127
+    if os.environ.get('TURN'):  # already inside a turn
+        os.execvp(command[0], command)
+    if mem > total():
+        sys.exit(f'turn: this computer has {gb(total())} of memory in all.')
+    ticket = None
+    try:
+        ticket = Ticket(command, mem, now)
+    except OSError as e:
+        say(f'running without a turn: {e}')
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda s, _: sys.exit(128 + s))
+    try:
+        if ticket:
+            ticket.wait()
+        share = str(max(1, cores() // places()))
+        env = {'CARGO_BUILD_JOBS': share, 'CMAKE_BUILD_PARALLEL_LEVEL': share, 'MAKEFLAGS': f'-j{share}', **os.environ, 'TURN': '1'}
+        unit = f'turn-{os.getpid()}-{int(time.time())}.scope'
+        capped = LINUX and run_quietly('systemd-run', '--user', '--scope', '--quiet', 'true').returncode == 0
+        box = ['systemd-run', '--user', '--scope', '--quiet', f'--unit={unit}', *(f'--property={p}' for p in (
+            f'MemoryMax={mem}', 'MemorySwapMax=0', 'CPUWeight=20', 'IOWeight=20')), '--'] if capped else []
+        signal.signal(signal.SIGINT, lambda *_: None)  # Ctrl-C reaches the command by itself
+        job = subprocess.Popen(box + command, env=env, preexec_fn=die_with_parent)
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, lambda s, _: job.send_signal(s))
+        if ticket:
+            with gate():
+                ticket.write(job=job.pid)
+        code = job.wait()
+        if capped:
+            end = dict(row.split('=', 1) for row in run_quietly(
+                'systemctl', '--user', 'show', '--property=Result', '--property=MemoryPeak', unit).stdout.splitlines())
+            if end.get('Result') == 'oom-kill':
+                peak = int(end['MemoryPeak']) if end.get('MemoryPeak', '').isdigit() else mem
+                if peak < mem * .98:
+                    say(f'stopped at {gb(peak)}, because the computer was running out of memory. Nothing is wrong with the command; run it again.')
+                else:
+                    say(f"stopped at its limit of {gb(mem)}. To give it more: turn -m {-(-mem * 2 // GB)}G {'--now ' * now}{shlex.join(command)}")
+                code = code or 137
+            run_quietly('systemctl', '--user', 'reset-failed', unit)
+        return code if code >= 0 else 128 - code
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        if ticket:
+            ticket.leave()
+
+
+def show():
+    with gate():
+        line = everyone()
+    running = [j for j in line if j['started']]
+    rows = [('Extra  ' if j['now'] else 'Running', j, j['started'], f"{gb(now)} of {gb(j['mem'])}") for j, now in zip(running, using(running))]
+    rows += [('Waiting', j, j['since'], '') for j in line if not j['started']]
+    wide = max((len(name(j)) for _, j, _, _ in rows), default=0)
+    for state, j, since, memory in rows:
+        print(f"{state}  {name(j):{wide}}  {ago(since):>10}  {memory}".rstrip())
+    n = places()
+    print(f"{n} place{'s' * (n != 1)}, {sum(not j['now'] for j in running)} taken. {gb(available())} of memory free.")
+
+
+# ---- the hook: a build that skips the line comes back
+
+WRAP = {'env', 'nice', 'ionice', 'time', 'timeout', 'nohup', 'exec', 'command', 'stdbuf', 'sudo', 'caffeinate',
+        'if', 'then', 'else', 'elif', 'while', 'until', 'do', '!', '{'}
+
+
+def commands(text):
+    """The commands in a line of shell, each as its words."""
+    text = re.sub(r'(<<-?\s*([\'"]?)(\w+)\2[^\n]*\n).*?^\s*\3[ \t]*$', r'\1', text, flags=re.S | re.M)
+    text = re.sub(r'^\s*#.*$', '', text.replace('\\\n', ' '), flags=re.M)
+    lex = shlex.shlex(text, posix=True, punctuation_chars='();<>|&\n')
+    lex.whitespace, lex.commenters, lex.whitespace_split = ' \t\r', '', True
+    words, skip = [], False
+    try:
+        for token in lex:
+            if token and not token.strip('();<>|&\n'):
+                skip = '<' in token or '>' in token
+                if skip and words and words[-1].isdigit():
+                    words.pop()  # the 2 of 2>&1
+                if not skip:
+                    yield words
+                    words = []
+            elif skip:
+                skip = False
+            else:
+                words.append(token)
+    except ValueError:
+        return
+    yield words
+
+
+def heavy(text):
+    """The first command in it that should have waited, or None."""
+    try:
+        more = [row.split() for row in (CONFIG / 'heavy').read_text().splitlines() if row.strip()]
+    except OSError:
+        more = []
+    for words in commands(text):
+        while words and (re.match(r'\w+=', words[0]) or words[0] in WRAP):
+            wrapper = '=' not in words.pop(0)
+            while wrapper and words and re.match(r'-|\d+[smh]?$', words[0]):
+                words.pop(0)
+        if not words:
+            continue
+        first, rest = os.path.basename(words[0]), [w for w in words[1:] if not w.startswith('+')]
+        if first in ('sh', 'bash', 'zsh') and rest and re.match(r'-\w*c$', rest[0]) and len(rest) > 1:
+            inner = heavy(rest[1])
+            if inner:
+                return inner
+        for phrase in HEAVY + more:
+            if first == phrase[0] and all(w in rest[:3 + len(phrase)] for w in phrase[1:]) and not QUICK & set(rest):
+                return words
+    return None
+
+
+def hook():
+    data = json.load(sys.stdin)
+    text = (data.get('tool_input') or {}).get('command')
+    words = heavy(text) if isinstance(text, str) else None
+    if words:
+        me = 'turn' if shutil.which('turn') else shlex.quote(os.path.abspath(__file__))
+        why = (f'Several agents share this computer, so heavy commands take turns. Put `{me}` in front: `{me} {shlex.join(words)}`. '
+               f'It waits for a free place, then runs the command as usual. If the wait may be long, run it in the background; '
+               f'if it is small and needed now, `{me} -m 1G --now`.')
+        print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny', 'permissionDecisionReason': why}}))
+
+
+def switch(on):
+    mine = f'{shlex.quote(os.path.abspath(__file__))} --hook'
+    files = [HOME / '.claude/settings.json'] + [HOME / '.codex/hooks.json'] * (HOME / '.codex').is_dir()
+    for path in files:
+        old = path.read_text() if path.exists() else ''
+        data = json.loads(old or '{}')
+        rows = data.setdefault('hooks', {}).setdefault('PreToolUse', [])
+        rows[:] = [r for r in rows if not any(re.search(r'\bturn\'? --hook$', h.get('command', '')) for h in r.get('hooks', []))]
+        if on:
+            rows.append({'matcher': 'Bash', 'hooks': [{'type': 'command', 'command': mine, 'timeout': 30}]})
+        if not rows:
+            del data['hooks']['PreToolUse']
+        if not data['hooks']:
+            del data['hooks']
+        if data == json.loads(old or '{}'):
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if on and old:
+            backup = path.with_name(path.name + '.before-turn')
+            backup.write_text(old)
+            backup.chmod(path.stat().st_mode)
+        path.write_text(json.dumps(data, indent=2) + '\n')
+        print(f"{'On' if on else 'Off'} in {short(str(path))}")
+    if on:
+        print('Open Claude Code sessions pick this up by themselves.' + (' Codex asks you to approve it.' if len(files) > 1 else ''))
+
+
+def main(args):
+    if not args:
+        return show()
+    if args in (['help'], ['--help'], ['-h']):
+        return print(__doc__.split('\n\n', 1)[1].strip())
+    if args == ['--hook']:
+        return hook()
+    if args in (['on'], ['off']):
+        return switch(args == ['on'])
+    if args[0] == 'places' and len(args) == 2 and args[1].isdigit() and int(args[1]):
+        CONFIG.mkdir(parents=True, exist_ok=True)
+        (CONFIG / 'places').write_text(args[1] + '\n')
+        return print(f"{args[1]} at once.")
+    mem = min(4 * GB, total() // 4)
+    now = False
+    while args and args[0].startswith('-'):
+        if args[0] == '--now':
+            now, args = True, args[1:]
+        elif args[0] == '-m' and len(args) > 1:
+            mem, args = size(args[1]), args[2:]
+        else:
+            break
+    if not args or args[0].startswith('-'):
+        sys.exit(__doc__.split('\n\n', 1)[1].strip())
+    return run(args, mem, now)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except OSError as e:
+        sys.exit(f'turn: {e}')
