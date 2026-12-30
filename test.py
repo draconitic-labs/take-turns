@@ -80,7 +80,7 @@ class Turns(unittest.TestCase):
         most = f'{turn.available() * 6 // 10 >> 20}M'
         first = subprocess.Popen([TURN, '-m', most, 'sleep', '4'], env=self.env, cwd=self.home)
         self.until('Running')
-        self.assertRegex(self.go('-m', most, 'true').stderr, r'of free memory \([\d.]+ GB now\)')
+        self.assertRegex(self.go('-m', most, 'true').stderr, r'of free memory \([\d.]+ [GM]B now\)')
         first.wait()
 
     @unittest.skipUnless(CAPPED, 'needs a systemd user session')
@@ -128,7 +128,7 @@ b.kill()
         self.go('memory', '120M')
         first = self.start('--now', 'sleep', '4')
         self.until('Extra')
-        self.assertIn('of the 0.1 GB shared by sleep 4', self.go('-m', '100M', '--now', 'true').stderr)
+        self.assertIn('of the 120 MB shared by sleep 4', self.go('-m', '100M', '--now', 'true').stderr)
         first.communicate()
         self.assertIn('turn memory 1G', self.go('-m', '200M', 'true').stderr)
 

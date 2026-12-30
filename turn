@@ -86,7 +86,7 @@ def size(text):
 
 
 def gb(n):
-    return f'{n / GB:.1f}'.replace('.0', '') + ' GB'
+    return f'{n / GB:.1f}'.replace('.0', '') + ' GB' if n >= GB or not n else f'{n >> 20} MB'
 
 
 # ---- the line: one locked file for each command. The lock goes when its owner does, however that ends.
@@ -207,8 +207,8 @@ def start(command, env=None):
 
 
 def inside(command):
-    """Runs the command from within its own space. Chrome and Electron programs move themselves to another
-    one, app-….scope, where the limit doesn't reach them, so this stays behind and brings them back."""
+    """Runs the command from within its own space. Chrome moves itself to another one, app-….scope,
+    where the limit doesn't reach it, so this stays behind and brings it back."""
     job, others = start(command), set()
     mine = Path('/sys/fs/cgroup' + Path('/proc/self/cgroup').read_text().strip().split('::')[-1])
 

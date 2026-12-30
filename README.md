@@ -5,7 +5,7 @@ Several coding agents on one computer will happily start three builds and a rend
 ```
 $ turn
 Running  cargo build --release (~/shop)              4 min  2.1 GB of 4 GB
-Running  ffmpeg -i tour.mov tour.mp4 (~/films)        31 s  0.9 GB of 4 GB
+Running  ffmpeg -i tour.mov tour.mp4 (~/films)        31 s  912 MB of 4 GB
 Waiting  lake build (~/proofs)                       2 min
 2 places, 2 taken. 9.3 GB of memory free.
 ```
@@ -24,14 +24,14 @@ Each command gets up to 4 GB of memory, or a quarter of what a smaller computer 
 turn: stopped at its limit of 4 GB. To give it more: turn -m 8G cargo build --release
 ```
 
-That holds for test browsers too. On Linux, Chrome and Electron apps move themselves out of the limits they were started under, even when Playwright or Puppeteer starts them. `turn` brings them back.
+That holds for test browsers too. On Linux, Chrome and browsers built on it move themselves out of the limit they were started under, even when a script starts them. `turn` brings them back.
 
 ## Get it
 
 It's one file, for Linux and macOS, and needs Python 3.9 or newer.
 
 ```
-curl -fsSL --create-dirs -o ~/.local/bin/turn https://raw.githubusercontent.com/draconitic-labs/take-turns/v0.1.0/turn
+curl -fsSL --create-dirs -o ~/.local/bin/turn https://raw.githubusercontent.com/draconitic-labs/take-turns/v0.1.1/turn
 chmod +x ~/.local/bin/turn
 ```
 
