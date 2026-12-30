@@ -66,6 +66,6 @@ Two commands run at once if you have eight processor cores or more, otherwise on
 
 Memory limits need Linux with systemd. On a Mac, or inside an agent's sandbox, `-m` decides when a command may start, but nothing stops it from growing.
 
-If `turn` itself is killed on Linux, its command stops too, and the place comes free.
+Stopping `turn` stops its command and frees the place. The one exception is `kill -9` on a Mac: the command carries on, without holding a place.
 
 MIT license.

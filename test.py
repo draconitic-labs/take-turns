@@ -65,7 +65,7 @@ class Turns(unittest.TestCase):
         self.assertEqual(self.go('-m', '50M', TURN, 'echo', 'in').stdout, 'in\n')
 
     def test_place_comes_free_when_killed(self):
-        for sig in (signal.SIGTERM, signal.SIGKILL):
+        for sig in [signal.SIGTERM] + [signal.SIGKILL] * turn.LINUX:
             j = self.start('sleep', '50')
             self.until('Running')
             time.sleep(1)
