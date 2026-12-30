@@ -16,6 +16,7 @@ class Turns(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items() if k not in ('TURN', 'XDG_CONFIG_HOME')}
         self.env.update(HOME=str(self.home), TURN_DIR=str(self.home / 'line'))
         self.go('places', '1')
+        self.go()
 
     def go(self, *args, **more):
         return subprocess.run([TURN, *args], env=self.env, cwd=self.home, capture_output=True, text=True, timeout=60, **more)
@@ -46,6 +47,14 @@ class Turns(unittest.TestCase):
         self.assertIn('waiting behind sh -c', errors[1])
         self.assertIn('0 taken', self.go().stdout)
 
+    def test_carries_on_without_a_line(self):
+        (self.home / 'line').rename(self.home / 'old')
+        (self.home / 'line').symlink_to(self.home / 'old')
+        r = self.go('-m', '50M', 'echo', 'in')
+        self.assertEqual(r.stdout, 'in\n')
+        self.assertIn('running without a turn', r.stderr)
+        self.assertEqual(self.go().returncode, 1)
+
     def test_two_places(self):
         self.go('places', '2')
         a, b = self.start('sleep', '3'), self.start('sleep', '3')
@@ -69,7 +78,7 @@ class Turns(unittest.TestCase):
         most = f'{turn.available() * 6 // 10 >> 20}M'
         first = subprocess.Popen([TURN, '-m', most, 'sleep', '4'], env=self.env, cwd=self.home)
         self.until('Running')
-        self.assertIn('of free memory', self.go('-m', most, 'true').stderr)
+        self.assertRegex(self.go('-m', most, 'true').stderr, r'of free memory \([\d.]+ GB now\)')
         first.wait()
         self.assertIn('in all', self.go('-m', '90000G', 'true').stderr)
 

@@ -85,8 +85,8 @@ def gb(n):
 @contextmanager
 def gate():
     LINE.mkdir(mode=0o700, exist_ok=True)
-    if LINE.stat().st_uid != os.getuid():
-        raise PermissionError(f'{LINE} belongs to someone else')
+    if LINE.is_symlink() or LINE.stat().st_uid != os.getuid():
+        raise PermissionError(f"{LINE} isn't yours")
     with open(LINE / 'gate', 'w') as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         yield
@@ -124,6 +124,7 @@ class Ticket:
     def wait(self):
         told = None
         while True:
+            now = ''
             with gate():
                 line = everyone()
                 running = [j for j in line if j['started']]
@@ -131,15 +132,16 @@ class Ticket:
                 ahead = [j for j in line if not j['started'] and not j['now'] and j['id'] < self.id]
                 if not self.is_['now'] and (ahead or len(taken) >= places()):
                     why = 'waiting behind ' + ', '.join(name(j) for j in taken + ahead)
-                elif spare(running) < self.is_['mem']:
+                elif (room := spare(running)) < self.is_['mem']:
                     why = f"waiting for {gb(self.is_['mem'])} of free memory"
+                    now = f' ({gb(max(0, room))} now)'
                 else:
                     self.write(started=time.time())
                     if told:
                         say(f"started after {ago(self.is_['since'])}")
                     return
             if why != told:
-                say(why)
+                say(why + now)
                 told = why
             time.sleep(1 if why.startswith('waiting behind') and ahead else .3)
 
