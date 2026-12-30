@@ -6,6 +6,7 @@ TURN = str(Path(__file__).with_name('turn').resolve())
 loader = importlib.machinery.SourceFileLoader('turn', TURN)
 turn = importlib.util.module_from_spec(importlib.util.spec_from_loader('turn', loader))
 loader.exec_module(turn)
+BROWSER = next(filter(None, map(shutil.which, ('google-chrome', 'chromium', 'chromium-browser', 'microsoft-edge', 'brave-browser'))), None)
 CAPPED = turn.LINUX and turn.run_quietly('systemd-run', '--user', '--scope', '--quiet', 'true').returncode == 0
 
 
@@ -75,12 +76,12 @@ class Turns(unittest.TestCase):
 
     def test_waits_for_promised_memory(self):
         self.go('places', '2')
+        self.go('memory', '900G')
         most = f'{turn.available() * 6 // 10 >> 20}M'
         first = subprocess.Popen([TURN, '-m', most, 'sleep', '4'], env=self.env, cwd=self.home)
         self.until('Running')
         self.assertRegex(self.go('-m', most, 'true').stderr, r'of free memory \([\d.]+ GB now\)')
         first.wait()
-        self.assertIn('in all', self.go('-m', '90000G', 'true').stderr)
 
     @unittest.skipUnless(CAPPED, 'needs a systemd user session')
     def test_limit(self):
@@ -89,6 +90,47 @@ class Turns(unittest.TestCase):
         self.assertIn('stopped at its limit', r.stderr)
         self.assertIn('stopped at its limit', self.go('-m', '60M', 'sh', '-c', f"{sys.executable} -c 'bytearray(300 << 20)'; true").stderr)
         self.assertNotIn('.scope', turn.run_quietly('systemctl', '--user', 'list-units', '--all', '--no-legend', f'turn-{os.getpid()}*').stdout)
+
+    # Chrome moves itself out of the space it was started in. Started from inside a script, as Playwright does.
+    BROWSE = '''
+import pathlib, subprocess, sys, time
+page, seconds, browser, profile = sys.argv[1:]
+b = subprocess.Popen([browser, '--headless=new', '--no-first-run', '--disable-gpu', '--no-sandbox', '--remote-debugging-port=0',
+                      '--user-data-dir=' + profile, page], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+time.sleep(float(seconds))
+for p in pathlib.Path('/proc').glob('[0-9]*'):
+    try:
+        if ('--user-data-dir=' + profile).encode() in (p / 'cmdline').read_bytes():
+            print((p / 'cgroup').read_text().strip().rsplit('/', 1)[-1])
+    except OSError:
+        pass
+b.kill()
+'''
+
+    def browse(self, limit, page, seconds):
+        return self.go('-m', limit, sys.executable, '-c', self.BROWSE, page, seconds, BROWSER, str(self.home / 'profile'))
+
+    @unittest.skipUnless(CAPPED and BROWSER, 'needs a systemd user session and a browser')
+    def test_browser_stays_inside(self):
+        spaces = self.browse('900M', 'about:blank', '6').stdout.split()
+        self.assertGreater(len(spaces), 4, spaces)
+        self.assertEqual(len(set(spaces)), 1, spaces)
+        self.assertRegex(spaces[0], r'^turn-')
+
+    @unittest.skipUnless(CAPPED and BROWSER, 'needs a systemd user session and a browser')
+    def test_browser_is_limited(self):
+        page = 'data:text/html,<script>k=[];setInterval(()=>k.push(new Uint8Array(48<<20).fill(7)),60)</script>'
+        r = self.browse('700M', page, '40')
+        self.assertIn('stopped at its limit', r.stderr)
+        self.assertEqual(r.returncode, 137)
+
+    def test_shared_memory(self):
+        self.go('memory', '120M')
+        first = self.start('--now', 'sleep', '4')
+        self.until('Extra')
+        self.assertIn('of the 0.1 GB shared by sleep 4', self.go('-m', '100M', '--now', 'true').stderr)
+        first.communicate()
+        self.assertIn('turn memory 1G', self.go('-m', '200M', 'true').stderr)
 
     def test_now_skips_the_line(self):
         first = self.start('sleep', '4')

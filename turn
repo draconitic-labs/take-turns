@@ -6,6 +6,7 @@ turn -m 8G COMMAND...    let it use up to 8 GB (the usual limit is 4 GB)
 turn --now COMMAND...    don't wait for a place, only for memory
 turn                     what's running and what's waiting
 turn places 3            how many run at once
+turn memory 24G          how much they may use together (usually half the computer's)
 turn on                  make Claude Code and Codex use turn for builds
 turn off                 stop doing that
 """
@@ -67,6 +68,14 @@ def using(jobs):
 def spare(running):
     """Free memory, less what the running jobs were promised and haven't taken yet."""
     return available() - sum(max(0, j['mem'] - now) for j, now in zip(running, using(running) if running else []))
+
+
+def most():
+    """What every job together may be promised."""
+    try:
+        return size((CONFIG / 'memory').read_text().strip())
+    except OSError:
+        return total() // 2
 
 
 def size(text):
@@ -132,6 +141,8 @@ class Ticket:
                 ahead = [j for j in line if not j['started'] and not j['now'] and j['id'] < self.id]
                 if not self.is_['now'] and (ahead or len(taken) >= places()):
                     why = 'waiting behind ' + ', '.join(name(j) for j in taken + ahead)
+                elif sum(j['mem'] for j in running) + self.is_['mem'] > most():
+                    why = f"waiting for {gb(self.is_['mem'])} of the {gb(most())} shared by " + ', '.join(name(j) for j in running)
                 elif (room := spare(running)) < self.is_['mem']:
                     why = f"waiting for {gb(self.is_['mem'])} of free memory"
                     now = f' ({gb(max(0, room))} now)'
@@ -178,7 +189,7 @@ def name(j):
 # ---- running one
 
 def die_with_parent():
-    os.nice(10)
+    os.nice(max(0, 10 - os.nice(0)))
     if LINUX:
         try:
             Path('/proc/self/oom_score_adj').write_text('800')  # if the computer runs out, this goes first
@@ -187,14 +198,60 @@ def die_with_parent():
         ctypes.CDLL(None).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
 
 
+def start(command, env=None):
+    signal.signal(signal.SIGINT, lambda *_: None)  # Ctrl-C reaches the command by itself
+    job = subprocess.Popen(command, env=env, preexec_fn=die_with_parent)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda s, _: job.send_signal(s))
+    return job
+
+
+def inside(command):
+    """Runs the command from within its own space. Chrome and Electron programs move themselves to another
+    one, app-….scope, where the limit doesn't reach them, so this stays behind and brings them back."""
+    job, others = start(command), set()
+    mine = Path('/sys/fs/cgroup' + Path('/proc/self/cgroup').read_text().strip().split('::')[-1])
+
+    def ours(pid):
+        try:
+            if f"TURN={os.environ['TURN']}".encode() in Path(f'/proc/{pid}/environ').read_bytes().split(b'\0'):
+                return True
+            while pid not in ('0', '1', str(os.getpid())):
+                pid = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[1]
+            return pid == str(os.getpid())
+        except OSError:
+            return False
+
+    while True:
+        try:
+            code = job.wait(.3)
+        except subprocess.TimeoutExpired:
+            code = None
+        for scope in set(mine.parent.glob('app-*.scope')) - others:
+            try:
+                pids = (scope / 'cgroup.procs').read_text().split()
+            except OSError:
+                continue
+            if any(map(ours, pids)):
+                for pid in pids:
+                    try:
+                        (mine / 'cgroup.procs').write_text(pid)
+                    except OSError:
+                        pass
+            elif pids:
+                others.add(scope)
+        if code is not None:
+            return code if code >= 0 else 128 - code
+
+
 def run(command, mem, now):
     if not shutil.which(command[0]):
         say(f'{command[0]}: command not found. Put turn right in front of the heavy command.')
         return 127
     if os.environ.get('TURN'):  # already inside a turn
         os.execvp(command[0], command)
-    if mem > total():
-        sys.exit(f'turn: this computer has {gb(total())} of memory in all.')
+    if mem > most():
+        sys.exit(f'turn: {gb(mem)} is more than the {gb(most())} that all turns share. To let them use more: turn memory {-(-mem // GB)}G')
     ticket = None
     try:
         ticket = Ticket(command, mem, now)
@@ -206,15 +263,13 @@ def run(command, mem, now):
         if ticket:
             ticket.wait()
         share = str(max(1, cores() // places()))
-        env = {'CARGO_BUILD_JOBS': share, 'CMAKE_BUILD_PARALLEL_LEVEL': share, 'MAKEFLAGS': f'-j{share}', **os.environ, 'TURN': '1'}
-        unit = f'turn-{os.getpid()}-{int(time.time())}.scope'
+        me = f'{os.getpid()}-{int(time.time())}'
+        env = {'CARGO_BUILD_JOBS': share, 'CMAKE_BUILD_PARALLEL_LEVEL': share, 'MAKEFLAGS': f'-j{share}', **os.environ, 'TURN': me}
+        unit = f'turn-{me}.scope'
         capped = LINUX and run_quietly('systemd-run', '--user', '--scope', '--quiet', 'true').returncode == 0
         box = ['systemd-run', '--user', '--scope', '--quiet', f'--unit={unit}', *(f'--property={p}' for p in (
-            f'MemoryMax={mem}', 'MemorySwapMax=0', 'CPUWeight=20', 'IOWeight=20')), '--'] if capped else []
-        signal.signal(signal.SIGINT, lambda *_: None)  # Ctrl-C reaches the command by itself
-        job = subprocess.Popen(box + command, env=env, preexec_fn=die_with_parent)
-        for sig in (signal.SIGTERM, signal.SIGHUP):
-            signal.signal(sig, lambda s, _: job.send_signal(s))
+            f'MemoryMax={mem}', 'MemorySwapMax=0', 'CPUWeight=20', 'IOWeight=20')), '--', sys.executable, os.path.abspath(__file__), '--inside'] if capped else []
+        job = start(box + command, env)
         if ticket:
             with gate():
                 ticket.write(job=job.pid)
@@ -228,7 +283,7 @@ def run(command, mem, now):
                     say(f'stopped at {gb(peak)}, because the computer was running out of memory. Nothing is wrong with the command; run it again.')
                 else:
                     say(f"stopped at its limit of {gb(mem)}. To give it more: turn -m {-(-mem * 2 // GB)}G {'--now ' * now}{shlex.join(command)}")
-                code = code or 137
+                code = 137
             run_quietly('systemctl', '--user', 'reset-failed', unit)
         return code if code >= 0 else 128 - code
     except KeyboardInterrupt:
@@ -352,12 +407,18 @@ def main(args):
         return print(__doc__.split('\n\n', 1)[1].strip())
     if args == ['--hook']:
         return hook()
+    if args[0] == '--inside':
+        return inside(args[1:])
     if args in (['on'], ['off']):
         return switch(args == ['on'])
     if args[0] == 'places' and len(args) == 2 and args[1].isdigit() and int(args[1]):
         CONFIG.mkdir(parents=True, exist_ok=True)
         (CONFIG / 'places').write_text(args[1] + '\n')
         return print(f"{args[1]} at once.")
+    if args[0] == 'memory' and len(args) == 2:
+        CONFIG.mkdir(parents=True, exist_ok=True)
+        (CONFIG / 'memory').write_text(f'{size(args[1]) >> 20}M\n')
+        return print(f'{gb(most())} between them.')
     mem = min(4 * GB, total() // 4)
     now = False
     while args and args[0].startswith('-'):
